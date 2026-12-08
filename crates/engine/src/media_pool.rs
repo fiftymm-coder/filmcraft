@@ -623,6 +623,11 @@ impl MediaSource for UnsupportedAsSlate {
     fn info(&self) -> &MediaInfo {
         self.inner.info()
     }
+    /// The frames and the decoder are the inner source's, not this wrapper's: forward, or a close
+    /// would free nothing for any file the pool wrapped (which is every file it imports).
+    fn release_cached(&self) {
+        self.inner.release_cached();
+    }
     fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
         match self.inner.video_frame(req) {
             Err(MediaError::Unsupported(why)) => {
