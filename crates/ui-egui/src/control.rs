@@ -586,7 +586,6 @@ pub fn handle(app: &mut FilmcraftApp, ctx: &egui::Context, req: &ControlRequest)
             collected.extend(app.frames.take_records());
             let rows: Vec<Value> = collected
                 .into_iter()
-                .into_iter()
                 .map(|r| {
                     let wall = r.finished.duration_since(r.started);
                     json!({
