@@ -53,6 +53,10 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 url = "2.5.8"
 log = "0.4"
+# The app's global allocator: the system one on Windows keeps freed frame-sized blocks in its free
+# lists and never hands them back, so a playback session leaves tens of gigabytes committed
+# (docs/plans/2026-12-11-playback-diagnosis.md §10).
+mimalloc = { version = "0.1", default-features = false }
 # All date/time conversion goes through chrono (no hand-rolled calendar code beyond the 400-year range extension; AGENTS.md).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 rayon = "1"

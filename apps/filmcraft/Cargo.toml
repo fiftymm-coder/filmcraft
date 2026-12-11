@@ -38,6 +38,8 @@ egui = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11"] }
 serde_json = { workspace = true }
 log = { workspace = true }
+# The global allocator (main.rs): returns freed frame buffers to the OS.
+mimalloc = { workspace = true }
 rfd = { workspace = true }
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 chrono = { workspace = true, features = ["clock"] }

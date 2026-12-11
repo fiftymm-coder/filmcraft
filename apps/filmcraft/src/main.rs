@@ -198,6 +198,14 @@ fn reject_nightly_cli_overrides(nightly: bool, launch: &Launch) {
     }
 }
 
+/// The allocator for the whole process. The system allocator on Windows keeps the blocks a
+/// playback session frees (frames, plans, prepared planes — several megabytes each, thousands of
+/// them per minute) in its free lists and does not hand them back to the OS: closing the project
+/// released 2.6 GB of 68 GB, and the commit charge of a six-minute sequence reached 100 GB. See
+/// `docs/plans/2026-12-11-playback-diagnosis.md` §10.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> eframe::Result {
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     let nightly = launch_profile::current().is_nightly();
