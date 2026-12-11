@@ -318,7 +318,13 @@ pub fn is_cpu_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOpti
 /// on the CPU, and so does a frame with an adjustment layer the device (`caps`) can't run or a
 /// complex transition anywhere at `t` (whole-frame fallback).
 fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, scale: f32, caps: DeviceCaps) -> bool {
-    !seq.settings.color.is_plain() || !layered_at(project, seq, t, scale, caps)
+    // A managed sequence (log footage on a Rec. 709 timeline) is not a reason to render the whole
+    // frame on the CPU any more: a layer carries its input transform on the GPU (#965), and the
+    // layer branch below declines (`plain`) only when the conversion is not expressible there or
+    // the clip needs a blended in-between frame. Rendering every such frame on the CPU cost a
+    // 6.2K project ~90 ms of CPU and a 26 MB upload per frame, which no preview resolution could
+    // hide.
+    !layered_at(project, seq, t, scale, caps)
 }
 
 fn is_adjustment(project: &Project, it: &TrackItem) -> bool {

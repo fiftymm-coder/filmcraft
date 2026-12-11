@@ -1639,8 +1639,30 @@ fn plan_job(
         return (filmcraft_render::plan::FramePlan::Layers { width: w, height: h, layers }, true);
     }
     let provider = provider(job, pool, services);
-    (filmcraft_render::plan::plan_frame(&job.project, seq, job.time, opts, caps, &provider), false)
+    let plan = filmcraft_render::plan::plan_frame(&job.project, seq, job.time, opts, caps, &provider);
+    // Which shape the planner chose, and how big: a `FramePlan::Image` is rendered on the CPU and
+    // uploaded whole, so a colour-managed sequence that lands there pays for a full-size render
+    // per frame. Counted here, next to the decision, so `perf.stats` can say which path a project
+    // takes instead of leaving it to be guessed from timings.
+    let kb = |w: usize, h: usize| (w as u64 * h as u64 * 4) / 1024;
+    let (kind, size) = match &plan {
+        filmcraft_render::plan::FramePlan::Image(i) => (0, kb(i.w, i.h)),
+        filmcraft_render::plan::FramePlan::Layers { width, height, .. } => (1, kb(*width, *height)),
+        filmcraft_render::plan::FramePlan::Composite { width, height, .. } => (2, kb(*width, *height)),
+    };
+    PLAN_KINDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LAST_PLAN_KB.store(size, std::sync::atomic::Ordering::Relaxed);
+    LAST_PLAN_SCALE.store((job.scale * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
+    (plan, false)
 }
+
+/// Plans by shape (`image`, `layers`, `composite`) and the size of the last one (stats).
+pub static PLAN_KINDS: [std::sync::atomic::AtomicU64; 3] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// W×H×4 bytes of the last plan (stats).
+pub static LAST_PLAN_KB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last plan's output scale, ×1000 (stats).
+pub static LAST_PLAN_SCALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Render a job to RGBA8; the flag says whether it came from a render preview.
 fn render_job(job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>, previews: &PreviewStore) -> (Rgba, bool) {

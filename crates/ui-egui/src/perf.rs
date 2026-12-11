@@ -30,6 +30,15 @@ pub fn stats(app: &FilmcraftApp) -> Value {
     frames["queued"] = json!(app.frames.queue_len());
     frames["renderCostMs"] = json!(app.frames.render_cost() * 1e3);
     frames["cache"] = json!({"images": images, "imageMB": image_bytes as f64 / 1e6, "plans": plans, "planMB": plan_bytes as f64 / 1e6});
+    // which shape the planner picks, and the size it produces (a `FramePlan::Image` is a whole
+    // CPU render, uploaded per frame)
+    frames["planKinds"] = json!({
+        "image": crate::frames::PLAN_KINDS[0].load(std::sync::atomic::Ordering::Relaxed),
+        "layers": crate::frames::PLAN_KINDS[1].load(std::sync::atomic::Ordering::Relaxed),
+        "composite": crate::frames::PLAN_KINDS[2].load(std::sync::atomic::Ordering::Relaxed),
+        "lastKB": crate::frames::LAST_PLAN_KB.load(std::sync::atomic::Ordering::Relaxed),
+        "lastScale": crate::frames::LAST_PLAN_SCALE.load(std::sync::atomic::Ordering::Relaxed),
+    });
     v["frames"] = frames;
     v["gpu"] = app.gpu.as_ref().map_or(Value::Null, |g| {
         json!({
