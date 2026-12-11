@@ -671,17 +671,39 @@ struct FrameRequest<'a> {
     shown: bool,
 }
 
+/// How much of the worker's time the frames queued ahead of the playhead may cost: the depth is
+/// what fits in this budget, so a job that costs a lot queues few frames.
+pub const PREFETCH_BUDGET: f64 = 0.2;
+
 /// Frames queued ahead of the playhead while playing (and how far ahead a queued job may be
 /// before it is dropped as stale).
-pub fn prefetch_depth(speed: f64) -> i64 {
-    if speed.abs() > 1.5 { 24 } else { 14 }
+///
+/// The depth is the count that fits in [`PREFETCH_BUDGET`] of one job's cost, not a fixed number:
+/// every queued job is a picture the source has to decode whether or not the playhead reaches it,
+/// and a job the monitor skips is decode time thrown away. On a 6K 4:2:2 project one job costs
+/// about 27 ms, so the budget keeps seven frames ahead instead of fourteen: measured with
+/// `ui.jobRecords`, fourteen left 114 of 281 jobs cancelled mid-decode (60 ms each, 6.8 s of the
+/// the 12 s window spent on pictures nobody saw). `job_cost` is one picture's **decode** cost, in
+/// seconds — rendering is cheap to repeat and the plan below already spaces heavy frames out —
+/// and `None` (or nothing measured yet) keeps the old, generous depth.
+pub fn prefetch_depth(speed: f64, job_cost: Option<f64>) -> i64 {
+    let base = if speed.abs() > 1.5 { 24 } else { 14 };
+    match job_cost {
+        Some(cost) if cost > 0.0 => ((PREFETCH_BUDGET / cost).floor() as i64).clamp(3, base),
+        _ => base,
+    }
 }
 
 /// Playback starts its clock once this many frames from the playhead are ready, or after
 /// the playback start-wait preference (0.5 s by default): otherwise the first frames after Play are due before any decoder had a
 /// chance to produce them (a seek decodes from the previous keyframe). Frames that are not ready
 /// when the clock starts are dropped to keep to it.
-pub const PREROLL_FRAMES: i64 = 6;
+///
+/// Half a second at 25 fps: the first second of a 6K 4:2:2 play was where the monitor dropped its
+/// frames (the GOP cache was still cold and every picture was decoded from a keyframe), and six
+/// frames were not enough to cover that. Filling twelve frames costs twelve jobs — about 0.37 s on
+/// the same project — and the start-wait preference still caps the wait at 0.5 s.
+pub const PREROLL_FRAMES: i64 = 12;
 
 /// Frames from one of the [`preroll_frames`] to the next at `speed`, negative in reverse: the
 /// frames playback shows.
@@ -1146,7 +1168,7 @@ impl FrameServer {
         } else if source_bound {
             SOURCE_BOUND_AHEAD
         } else {
-            prefetch_depth(speed)
+            prefetch_depth(speed, Some(source_cost))
         };
         for i in 0..ahead {
             let f = key.frame + (lead + i * stride) * dir * step;
@@ -1675,7 +1697,7 @@ fn same_view(a: (&FrameKey, u32), b: (&FrameKey, u32)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameKey, Lookback, PlaybackMeter, SOURCE_BOUND_AHEAD, SampleOrigin, Target, background_work, current_source_samples,
+        FrameKey, Lookback, PREROLL_FRAMES, PlaybackMeter, SOURCE_BOUND_AHEAD, SampleOrigin, Target, background_work, current_source_samples,
         keeps_playback_job, lookback_frames, occupancy_cannot_keep_up, playback_plan, playback_span, prefetch_depth,
         recent_keys, same_view, source_cannot_keep_up,
     };
@@ -2115,11 +2137,29 @@ mod tests {
         assert_eq!(playback_plan(0.0, 24.0, 6), light, "decode-only frames plan as light ones");
         assert!(source_cannot_keep_up(0.030, 50.0));
         assert!(!source_cannot_keep_up(0.012, 50.0));
-        assert!(SOURCE_BOUND_AHEAD < prefetch_depth(1.0));
+        assert!(SOURCE_BOUND_AHEAD < prefetch_depth(1.0, None));
         // heavy effects: a job starts further ahead and frames between jobs are skipped
         let heavy = playback_plan(0.5, 24.0, 6);
         assert!(heavy.0 > light.0, "a heavier frame starts further ahead");
         assert!(heavy.1 > light.1, "a heavier frame skips more");
+    }
+
+    #[test]
+    fn the_prefetch_queue_costs_about_a_fifth_of_a_second() {
+        // the measured 6K 4:2:2 job: 27 ms decode + 0.1 ms render, one worker
+        assert_eq!(prefetch_depth(1.0, Some(0.0271)), 7);
+        // a cheap frame keeps the generous depth, a very expensive one keeps only the floor
+        assert_eq!(prefetch_depth(1.0, Some(0.001)), 14);
+        assert_eq!(prefetch_depth(2.0, Some(0.001)), 24, "fast forward looks further ahead");
+        assert_eq!(prefetch_depth(1.0, Some(0.5)), 3);
+        // before any job has run, the old depth: nothing measured, nothing to shrink it with
+        assert_eq!(prefetch_depth(1.0, None), 14);
+        assert_eq!(prefetch_depth(1.0, Some(0.0)), 14);
+    }
+
+    #[test]
+    fn playback_waits_for_half_a_second_of_frames_before_starting() {
+        assert_eq!(PREROLL_FRAMES, 12);
     }
 
     #[test]
@@ -2141,8 +2181,8 @@ mod tests {
         // switching to source-bound: frames queued under the render-bound depth fall outside
         let span = playback_span(1, SOURCE_BOUND_AHEAD, 1, 1, true);
         assert!((1..=SOURCE_BOUND_AHEAD).all(|off| keeps_playback_job(off, 1, span, 0)), "the frames it asks for");
-        assert!(!keeps_playback_job(prefetch_depth(1.0), 1, span, 0), "a deep prefetch frame is dropped");
-        assert!(keeps_playback_job(prefetch_depth(1.0), 1, playback_span(1, prefetch_depth(1.0), 1, 1, false), 0));
+        assert!(!keeps_playback_job(prefetch_depth(1.0, None), 1, span, 0), "a deep prefetch frame is dropped");
+        assert!(keeps_playback_job(prefetch_depth(1.0, None), 1, playback_span(1, prefetch_depth(1.0, None), 1, 1, false), 0));
         // behind the playhead: queued jobs go, a running one within the look-back may finish
         assert!(!keeps_playback_job(-2, 1, span, 0));
         assert!(keeps_playback_job(-2, 1, span, 5));
