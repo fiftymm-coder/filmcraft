@@ -240,6 +240,18 @@ impl VideoDecoder for HybridDecoder {
         self.carry.clear();
     }
 
+    /// The scale reaches both decoders, so a fall back to software does not lose it: one that
+    /// cannot decode or unpack smaller ignores it, and the software HEVC/4:2:2 paths unpack at the
+    /// level themselves.
+    fn set_scale(&mut self, level: u8) {
+        if let Some(hw) = self.hw.as_mut() {
+            hw.set_scale(level);
+        }
+        if let Some(sw) = self.sw.as_mut() {
+            sw.set_scale(level);
+        }
+    }
+
     fn name(&self) -> &str {
         match (&self.hw, &self.sw) {
             (Some(hw), _) => hw.name(),
