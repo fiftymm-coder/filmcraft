@@ -95,12 +95,14 @@
 | 0.2 | Upstream issue: Perspective/Subspace = similarity, нет rolling shutter, Synthesize Edges = растяжка | `tools` t_171d95fd (ready) | ссылка на issue в §10 |
 | 1 | Фон-анализ + кеш: взять #4887 (или его ядро) в наш стек / решить, портируем или ждём | `tools` t_36f53446 (ready) | на Rock.fcproj на 3:18 нет провала: к/с ≥ 20, дропы как на соседних участках; повторный запуск приложения не пересчитывает анализ |
 | 2 | UI: прогресс/статус/отмена — из #4887 (бейдж «Analyzing in background», `sequence.inspect.analysis`) и/или #5778 (прогресс + Cancel в статус-баре на экспорте) | `tools` t_e2e66cb8 (todo, родитель t_36f53446) | видимый статус в мониторе/статус-баре, отмена работает |
-| 3 | GPU-варп: портировать Warp Stabilizer из #5311 (или дождаться мержа) | `tools` t_b773d56e (todo, родитель t_36f53446) | `renderMs` стабилизированного кадра ~ как у нестабилизированного; к/с 25 на 6K 4:2:2 |
-| 4 | Качество: метрика остаточного дрожания + сравнение с Premiere по 4 методам | `tools` t_883aea9a (todo, родитель t_c04db5b9) | таблица «метод × FilmCraft/Premiere» с числами и выводом |
-| 5 | По результату этапа 4: регионная модель (Subspace/Perspective), rolling shutter; по результату 3 — нужен ли GPU-трекер | заводится после 3–4 | — |
+| 3 | **Research / prior art**: NLE-доки (Premiere, Resolve, FCP), OSS (vid.stab, OpenCV videostab, Gyroflow), статьи (Subspace 2011, L1 2011, Bundled Paths 2013, MeshFlow 2016, RS 2012), устройства (GoPro/DJI/iPhone); карта источников + страничные выжимки + 5 строк prior-art | заводится; research-note `docs/plans/2026-12-14-stabilization-research.md` | карта источников в research-note, 4 статьи со страницами, выбранная модель/алгоритм |
+| 4 | **Качество: диагностика и стенд**: A1 равные настройки PSR с Premiere (Denis подтвердил: в обоих PSR), A2 дамп пути/коррекций и сверка 0.26 vs 0.93 px@6K, A3 синтетика с ground truth, A4 sweep smoothness/detailed/framing + метрики stability/crop/distortion | `tools` t_883aea9a | отчёт с числами, расхождение объяснено, ясно, что чинить |
+| 5 | **Правки алгоритма** в similarity (трекер/сглаживание/framing) до потолка; затем по результату 3–4 — регионная модель (mesh/subspace) и rolling shutter | заводится | gate: синтетика ≤0.1 px@6K, реальный PSR ≥ Premiere PSR; решение о mesh |
+| 6 | **Производительность**: GPU-варп (порт #5311, интерфейс «сетка коррекций» на будущее — можно параллельно 4–5), GPU OOM экспорта, кеш CLI, софт-H.264 6K | `tools` t_b773d56e, t_ffc7de3e, t_13d1f713, t_14a701eb | `renderMs` ~ как без стабилизатора; экспорт 1 с 6K ≤1.2 с; нет OOM; CLI читает `.stab` |
 
-Правило: не брать этап 3 раньше этапа 1 — иначе меряем GPU-варп на фоне синхронного анализа.
-Не трогать алгоритм качества до этапа 4: сначала метрика, потом правки.
+Правило: research (3) и диагностика (4) — до правок алгоритма и до вложений в GPU-исполнитель;
+GPU-варп (6) можно вести параллельно, пока модель similarity, но интерфейс — сразу под будущую сетку.
+Не оптимизировать CPU-варп. Экспортный энкодер (6) — отдельный вектор, к алгоритму не относится.
 
 ## 6. Протокол замера (чтобы числа были сравнимы)
 
@@ -287,6 +289,12 @@ LK на пересемплированном варпом кадре шумит,
 - Софтверный H.264 на 6K: 183 мс/кадр соло — отдельная карточка (пресет `Preset::Balanced` в
   `h264_factory`, slices = `h264_slices(4160)` = 65; что даёт Speed/больше потока — мерить).
 
+- **14.12.2026, архитектура и research.** Denis подтвердил: в Premiere и FilmCraft стояли одинаковые
+  настройки — Position, Scale, Rotation (т.е. сравнение 0.93 vs 0.61 — в одной модели, не PSR против
+  Subspace). Согласован порядок: research/prior art → диагностика и стенд качества → правки алгоритма
+  в similarity → (по результату) регионная модель и rolling shutter; GPU-варп можно параллельно с
+  интерфейсом под сетку коррекций. Карта prior art: `docs/plans/2026-12-14-stabilization-research.md`.
+
 ## 10. Ссылки
 
 - PR #4887 — Warp Stabilizer analyses once per source, in the background, without holding up the
@@ -300,4 +308,5 @@ LK на пересемплированном варпом кадре шумит,
 - Issue #6291 — Warp Stabilizer: Perspective и Subspace Warp сведены к similarity, rolling shutter не
   обрабатывается, «Synthesize Edges» растягивает крайние пиксели: https://github.com/storytold/filmcraft/issues/6291
 - Диагностика воспроизведения (в т. ч. §10.4 про стабилизатор): `docs/plans/2026-12-11-playback-diagnosis.md`
+- Research note (prior art стабилизации: NLE, OSS, статьи, устройства): `docs/plans/2026-12-14-stabilization-research.md`
 - Стек своих правок: `plan/our-stack.md`
