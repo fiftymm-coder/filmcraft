@@ -63,7 +63,7 @@ pub fn to_frame_at_level(plane: &[u8], pitch: usize, rows: usize, crop: (usize, 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(oh / 32).max(1);
     let rows_per = oh.div_ceil(threads);
     if threads <= 1 {
-        convert_rows(src, pitch, x, step, oh, &mut luma, &mut blue, &mut red);
+        convert_rows(Band { src, pitch, crop_x: x, step, rows: oh }, &mut luma, &mut blue, &mut red);
     } else {
         std::thread::scope(|scope| {
             let chunks = luma.chunks_mut(rows_per * ow).zip(blue.chunks_mut(rows_per * cw).zip(red.chunks_mut(rows_per * cw)));
@@ -71,7 +71,7 @@ pub fn to_frame_at_level(plane: &[u8], pitch: usize, rows: usize, crop: (usize, 
                 let first = chunk * rows_per;
                 let rows = (oh - first).min(rows_per);
                 let rows_src = &src[first * step * pitch..];
-                scope.spawn(move || convert_rows(rows_src, pitch, x, step, rows, out_luma, out_blue, out_red));
+                scope.spawn(move || convert_rows(Band { src: rows_src, pitch, crop_x: x, step, rows }, out_luma, out_blue, out_red));
             }
         });
     }
@@ -79,10 +79,20 @@ pub fn to_frame_at_level(plane: &[u8], pitch: usize, rows: usize, crop: (usize, 
     Ok(VideoFrame { width: ow as u32, height: oh as u32, data, color, par, pts: filmcraft_time::Tick::ZERO })
 }
 
-/// `rows` output rows starting at `src[0]`: luma out (two samples per pixel pair) and the two
-/// chroma planes (one sample each per pair). Row `row` of the output is row `row * step` of the
-/// surface, and its pixel pair `j` is pair `j * step` of that row.
-fn convert_rows(src: &[u8], pitch: usize, crop_x: usize, step: usize, rows: usize, luma: &mut [u16], blue: &mut [u16], red: &mut [u16]) {
+/// Where the output rows of a band come from: `rows` output rows starting at `src[0]`, whose row
+/// `row` is row `row * step` of the surface and whose pixel pair `j` is pair `j * step` of that
+/// row, beginning `crop_x` samples in.
+struct Band<'a> {
+    src: &'a [u8],
+    pitch: usize,
+    crop_x: usize,
+    step: usize,
+    rows: usize,
+}
+
+/// A band's rows as luma (two samples per pixel pair) and the two chroma planes (one each).
+fn convert_rows(band: Band<'_>, luma: &mut [u16], blue: &mut [u16], red: &mut [u16]) {
+    let Band { src, pitch, crop_x, step, rows } = band;
     let w = luma.len() / rows;
     let cw = blue.len() / rows;
     for row in 0..rows {
