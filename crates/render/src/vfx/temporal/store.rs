@@ -5,7 +5,7 @@
 //! [`crate::vfx::AnalysisSpan`]), followed by the analysed ranges of the source's frames:
 //!
 //! ```text
-//! magic "FCSTAB" 0 2 | identity length u32 | identity | width u32 | height u32 | fps f64
+//! magic "FCSTAB" 0 3 | identity length u32 | identity | width u32 | height u32 | fps f64
 //! | ranges u32 | ranges × (first frame i64 | steps u32 | steps × (a b c d e f) f64)
 //! ```
 //!
@@ -25,7 +25,7 @@ use super::ranges::{MAX_SOURCE_STEPS, Range, Ranges};
 
 /// Format and tracker version: bump it when the file layout or the analysis changes, so paths
 /// made by an older tracker are made again.
-const MAGIC: &[u8; 8] = b"FCSTAB\x00\x02";
+const MAGIC: &[u8; 8] = b"FCSTAB\x00\x03";
 /// Most ranges a file may hold.
 const MAX_RANGES: usize = 1 << 16;
 /// Longest identity a file may hold.

@@ -185,9 +185,9 @@ impl Backend {
             return Backend::Bridge(BridgeClient::new(addr).unwrap_or_else(|e| usage(e)));
         }
         let mut s = Session::default();
-        // user export presets (and other per-user libraries) from the data directory
+        // preferences, media cache and per-user libraries from the data directory
         if let Some(dir) = a.opt("--data-dir").map(std::path::PathBuf::from).or_else(filmcraft_engine::autosave::default_data_dir) {
-            s.export_presets.set_dir(&dir);
+            s.attach_data_dir(&dir);
         }
         if let Some(p) = a.opt("--project") {
             if let Err(e) = s.execute("file.open", json!({"path": p})) {
@@ -636,7 +636,7 @@ fn live_config(a: &Args, when_closed: Option<filmcraft_automation::live::WhenApp
         data_dir,
         Box::new(move || {
             let mut s = Session::default();
-            s.export_presets.set_dir(&presets);
+            s.attach_data_dir(&presets);
             Ok(s)
         }),
     );

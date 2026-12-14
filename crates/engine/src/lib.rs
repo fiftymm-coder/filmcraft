@@ -843,6 +843,25 @@ impl Session {
         Ok(())
     }
 
+    /// Headless frontends (CLI, MCP when FilmCraft is closed): load preferences from the data
+    /// directory and apply the media cache, proxies and decode budget as the app does, without
+    /// starting auto-save or the crash-recovery journal. Reads the Warp Stabilizer `.stab`
+    /// analyses the app kept instead of analysing every clip on every export.
+    pub fn attach_data_dir(&mut self, data_dir: &std::path::Path) {
+        let prefs_path = data_dir.join("preferences.json");
+        self.prefs = autosave::Preferences::load(&prefs_path);
+        self.state.selection_follows_playhead = self.prefs.timeline.selection_follows_playhead;
+        self.prefs.apply_hardware_decoding();
+        self.media.set_use_proxies(self.prefs.media.enable_proxies);
+        filmcraft_codecs::set_frame_budget(self.prefs.memory.decode_cache_mb as usize * (1 << 20));
+        self.shortcuts.set_dir(data_dir);
+        self.presets.set_dir(data_dir);
+        self.caption_style_presets.set_dir(data_dir);
+        self.export_presets.set_dir(data_dir);
+        self.prefs_path = Some(prefs_path);
+        self.apply_media_cache();
+    }
+
     /// Clean shutdown: flush and stop the worker. Unsaved changes stay in the journal (offered on
     /// the next launch); otherwise the session's journal directory is removed.
     pub fn shutdown(&mut self) {

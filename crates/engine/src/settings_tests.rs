@@ -547,13 +547,32 @@ fn media_cache_clean_deletes_stabilizer_analyses_of_both_formats() {
     let stab = settings::stabilizer_root(&cache);
     std::fs::create_dir_all(&stab).unwrap();
     let old = stab.join("0123456789abcdef.stab");
+    let prev = stab.join("1111111111111111.stab");
     let new = stab.join("fedcba9876543210.stab");
     std::fs::write(&old, [b"FCSTAB\x00\x01".as_slice(), &[0u8; 64]].concat()).unwrap();
-    std::fs::write(&new, [b"FCSTAB\x00\x02".as_slice(), &[0u8; 64]].concat()).unwrap();
+    std::fs::write(&prev, [b"FCSTAB\x00\x02".as_slice(), &[0u8; 64]].concat()).unwrap();
+    std::fs::write(&new, [b"FCSTAB\x00\x03".as_slice(), &[0u8; 64]].concat()).unwrap();
     let r = s.execute("mediaCache.clean", json!({})).unwrap();
-    assert!(!old.exists() && !new.exists(), "both formats deleted: {r}");
-    assert_eq!(r["files"], 2);
+    assert!(!old.exists() && !prev.exists() && !new.exists(), "all formats deleted: {r}");
+    assert_eq!(r["files"], 3);
     s.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Headless frontends attach the data directory without starting auto-save: the media cache (and
+/// with it the Warp Stabilizer `.stab` analyses) is found as in the app.
+#[test]
+fn attach_data_dir_finds_the_media_cache_without_autosave() {
+    let dir = tmp_dir("attach-data-dir");
+    let data = dir.join("data");
+    let location = dir.join("cache");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("preferences.json"), json!({"mediaCache": {"location": location.to_string_lossy()}}).to_string()).unwrap();
+    let mut s = Session::default();
+    s.attach_data_dir(&data);
+    assert!(s.persistence.is_none());
+    assert_eq!(s.prefs_path.as_deref(), Some(data.join("preferences.json").as_path()));
+    assert_eq!(s.media_cache_dir().unwrap(), location.join(settings::CUSTOM_CACHE_FOLDER));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

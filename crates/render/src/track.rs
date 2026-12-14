@@ -272,27 +272,31 @@ fn lk(pa: &[Gray], pb: &[Gray], p: [f32; 2]) -> Option<[f32; 2]> {
     (q[0].is_finite() && q[1].is_finite() && q[0] >= 0.0 && q[1] >= 0.0 && q[0] < w && q[1] < h).then_some(q)
 }
 
-/// Least-squares fit of `method` mapping `src` → `dst`.
-pub fn fit_ls(method: TrackMethod, src: &[Vec2], dst: &[Vec2]) -> Option<Affine> {
+/// Weighted least-squares fit of `method` mapping `src` → `dst` (2D weighted Procrustes:
+/// `[a −b; b a]` minimising Σ wᵢ |R sᵢ + t − dᵢ|²).
+fn fit_ls_w(method: TrackMethod, src: &[Vec2], dst: &[Vec2], w: &[f64]) -> Option<Affine> {
     let n = src.len();
-    if n == 0 || (method != TrackMethod::Position && n < 2) {
+    if n == 0 || w.len() != n || (method != TrackMethod::Position && n < 2) {
         return None;
     }
-    let inv = 1.0 / n as f64;
-    let cs = src.iter().fold(Vec2::ZERO, |a, p| a + *p) * inv;
-    let cd = dst.iter().fold(Vec2::ZERO, |a, p| a + *p) * inv;
+    let sw: f64 = w.iter().sum();
+    if sw < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / sw;
+    let cs = src.iter().zip(w).fold(Vec2::ZERO, |a, (p, wi)| a + *p * *wi) * inv;
+    let cd = dst.iter().zip(w).fold(Vec2::ZERO, |a, (p, wi)| a + *p * *wi) * inv;
     if method == TrackMethod::Position {
         let t = cd - cs;
         return Some(Affine::translate(t.x, t.y));
     }
-    // 2D Procrustes: [a −b; b a] minimising Σ |R s + t − d|²
     let (mut sa, mut sb, mut ss) = (0.0, 0.0, 0.0);
-    for (s, d) in src.iter().zip(dst) {
+    for ((s, d), wi) in src.iter().zip(dst).zip(w) {
         let (x, y) = (s.x - cs.x, s.y - cs.y);
         let (u, v) = (d.x - cd.x, d.y - cd.y);
-        sa += x * u + y * v;
-        sb += x * v - y * u;
-        ss += x * x + y * y;
+        sa += wi * (x * u + y * v);
+        sb += wi * (x * v - y * u);
+        ss += wi * (x * x + y * y);
     }
     if ss < 1e-12 {
         return None;
@@ -309,6 +313,12 @@ pub fn fit_ls(method: TrackMethod, src: &[Vec2], dst: &[Vec2]) -> Option<Affine>
     let lin = Affine { a, b, c: -b, d: a, e: 0.0, f: 0.0 };
     let t = cd - lin.apply(cs);
     Some(Affine { e: t.x, f: t.y, ..lin })
+}
+
+/// Least-squares fit of `method` mapping `src` → `dst`.
+pub fn fit_ls(method: TrackMethod, src: &[Vec2], dst: &[Vec2]) -> Option<Affine> {
+    let w = vec![1.0f64; src.len()];
+    fit_ls_w(method, src, dst, &w)
 }
 
 /// Deterministic xorshift for RANSAC sampling.
@@ -374,7 +384,37 @@ pub fn fit_robust(method: TrackMethod, src: &[Vec2], dst: &[Vec2]) -> Option<(Af
         best = inl;
     }
     let (s, d): (Vec<Vec2>, Vec<Vec2>) = best.iter().map(|&q| (src[q], dst[q])).unzip();
-    fit_ls(method, &s, &d).map(|m| (m, best.len()))
+    let mut model = fit_ls(method, &s, &d)?;
+    // Robust refinement over every tracked match. RANSAC draws a finite random sample, so on
+    // borderline frames two runs can land on different near-equal consensus sets (measured:
+    // steps differing by 0.2–0.5 px at analysis resolution, i.e. 1–2 px at 6K). A deterministic
+    // iteratively reweighted fit with Cauchy weights settles on one smooth solution.
+    const C: f64 = 0.6; // px: residuals beyond this lose weight as 1 / (1 + (r/C)²)
+    let mut w = vec![1.0f64; n];
+    for _ in 0..15 {
+        for (i, wi) in w.iter_mut().enumerate() {
+            let r = (model.apply(src[i]) - dst[i]).length();
+            let u = r / C;
+            *wi = 1.0 / (1.0 + u * u);
+        }
+        let next = fit_ls_w(method, src, dst, &w)?;
+        let d = ((next.a - model.a).powi(2) + (next.b - model.b).powi(2) + (next.e - model.e).powi(2) + (next.f - model.f).powi(2)).sqrt();
+        model = next;
+        if d < 1e-9 {
+            break;
+        }
+    }
+    // Final plain least-squares refit on the support of that solution: every match within the
+    // consensus radius, so exact data is recovered exactly and gross outliers keep zero say.
+    let support: Vec<usize> = (0..n).filter(|&i| (model.apply(src[i]) - dst[i]).length() < RANSAC_THRESHOLD).collect();
+    if support.len() >= k {
+        let (s, d): (Vec<Vec2>, Vec<Vec2>) = support.iter().map(|&q| (src[q], dst[q])).unzip();
+        if let Some(m) = fit_ls(method, &s, &d) {
+            model = m;
+        }
+    }
+    let inliers = inliers_of(&model).len();
+    Some((model, inliers))
 }
 
 /// One tracking step's result.

@@ -125,6 +125,93 @@ fn gray_of(img: &Image) -> Gray {
     Gray::new(img.w, img.h, px)
 }
 
+/// Clean an analysis frame before tracking: 5-tap binomial low-pass (σ ≈ 1 px in analysis
+/// pixels) then local contrast normalisation over a 25×25 neighbourhood.
+///
+/// The decoder's scaled frames carry fine detail and sharpening that make the sub-pixel LK
+/// tracking jitter: on a 6K interior clip at 1560 px the per-frame noise of the tracked path was
+/// 2.3 px@6K against 0.9 px@6K of real camera shake. The low-pass brings it to 0.7–0.9 px@6K and
+/// the local normalisation, which evens out the flat log-gamma interiors, to 0.54 px@6K (and the
+/// step estimates stop depending on 8-bit rounding). Smoothing the input does not smooth the
+/// camera path: the shake is many pixels per frame; the filter only removes sub-pixel aliasing
+/// the tracker would otherwise invent.
+pub(super) fn smooth_gray(g: &Gray) -> Gray {
+    let (w, h) = (g.w, g.h);
+    const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut s = 0.0f32;
+            for (i, k) in K.iter().enumerate() {
+                let xx = (x as isize + i as isize - 2).clamp(0, w as isize - 1) as usize;
+                s += k * g.px[row + xx];
+            }
+            tmp[row + x] = s;
+        }
+    }
+    let mut blurred = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut s = 0.0f32;
+            for (i, k) in K.iter().enumerate() {
+                let yy = (y as isize + i as isize - 2).clamp(0, h as isize - 1) as usize;
+                s += k * tmp[yy * w + x];
+            }
+            blurred[y * w + x] = s;
+        }
+    }
+    // local contrast normalisation: (x − mean) / (std + eps) · gain + offset
+    let mean = box_mean(&blurred, w, h, 12);
+    let sq: Vec<f32> = blurred.iter().map(|v| v * v).collect();
+    let mean2 = box_mean(&sq, w, h, 12);
+    const GAIN: f32 = 45.0 / 255.0;
+    const EPS: f32 = 6.0 / 255.0;
+    const OFFSET: f32 = 128.0 / 255.0;
+    let px: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let var = (mean2[i] - mean[i] * mean[i]).max(0.0);
+            (OFFSET + GAIN * (blurred[i] - mean[i]) / (var.sqrt() + EPS)).clamp(0.0, 1.0)
+        })
+        .collect();
+    Gray::new(w, h, px)
+}
+
+/// Mean over a (2r+1)×(2r+1) window with replicated borders (separable sliding sums).
+fn box_mean(a: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let win = (2 * r + 1) as f32;
+    let mut tmp = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        let mut s = 0.0f32;
+        for k in -(r as isize)..=(r as isize) {
+            s += a[row + k.clamp(0, w as isize - 1) as usize];
+        }
+        tmp[row] = s / win;
+        for x in 1..w {
+            let add = (x + r).min(w - 1);
+            let rem = (x as isize - r as isize - 1).clamp(0, w as isize - 1) as usize;
+            s += a[row + add] - a[row + rem];
+            tmp[row + x] = s / win;
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for x in 0..w {
+        let mut s = 0.0f32;
+        for k in -(r as isize)..=(r as isize) {
+            s += tmp[k.clamp(0, h as isize - 1) as usize * w + x];
+        }
+        out[x] = s / win;
+        for y in 1..h {
+            let add = (y + r).min(h - 1);
+            let rem = (y as isize - r as isize - 1).clamp(0, h as isize - 1) as usize;
+            s += tmp[add * w + x] - tmp[rem * w + x];
+            out[y * w + x] = s / win;
+        }
+    }
+    out
+}
+
 /// Saliency centroid (0..1 of the frame): gradient energy weighted, mildly centre-biased.
 pub(crate) fn saliency_centroid(img: &Image) -> (f32, f32) {
     let g = gray_of(img);
@@ -1024,6 +1111,8 @@ fn analyse(
     let src_w = env.source_size().0.max(1) as f32;
     let target_w = if detailed { 960.0 } else { 480.0 };
     let scale = (target_w / src_w).min(1.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    let dump_frames: Option<std::path::PathBuf> = std::env::var("FILMCRAFT_STAB_DUMP_FRAMES").ok().filter(|s| !s.is_empty()).map(Into::into);
     let mut runs = Vec::with_capacity(todo.runs.len());
     // frames of the clip analysed once the runs before this one are done
     let mut known = todo.known;
@@ -1039,7 +1128,21 @@ fn analyse(
                         if let Some(r) = report {
                             r.store((known + k + 1 - usize::from(first_known)).min(todo.n), Ordering::Relaxed);
                         }
-                        env.analysis_frame(from + k, scale).map(|f| Prepared::new(gray_of(&f)))
+                        env.analysis_frame(from + k, scale).map(|f| {
+                            let g = gray_of(&f);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(dir) = &dump_frames {
+                                if (21..=95).contains(&(from + k)) {
+                                    use std::io::Write;
+                                    let _ = std::fs::create_dir_all(dir);
+                                    let bytes: Vec<u8> = g.px.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+                                    if let Ok(mut file) = std::fs::File::create(dir.join(format!("{:04}.u8", from + k))) {
+                                        let _ = file.write_all(&bytes);
+                                    }
+                                }
+                            }
+                            Prepared::new(smooth_gray(&g))
+                        })
                     },
                     |p: &Prepared| (p.base().w, p.base().h),
                     |a: &Prepared, b: &Prepared, (w, h)| {
@@ -1216,6 +1319,57 @@ pub(crate) fn cover_scale(corr: &Affine, w: f64, h: f64, max: f64) -> f64 {
     hi
 }
 
+/// Diagnostics: when `FILMCRAFT_STAB_DUMP` names a file, the first Warp Stabilizer frame rendered
+/// by this process writes the analysed path, the corrections and the matrix applied there, so a
+/// render that disagrees with the arithmetic can be compared against the numbers it actually used.
+#[cfg(not(target_arch = "wasm32"))]
+fn dump_stabilizer(
+    path: &StabilizerPath,
+    smooth_frames: f64,
+    no_motion: bool,
+    preserve_scale: bool,
+    corr: &[Affine],
+    zoom: f64,
+    framing: u32,
+    k: usize,
+    m: &Affine,
+    img: (usize, usize),
+) {
+    use std::io::Write;
+    let Ok(file) = std::env::var("FILMCRAFT_STAB_DUMP") else { return };
+    if file.is_empty() {
+        return;
+    }
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut out = String::new();
+    out.push_str(&format!("PATH {} {} {:.9} {}\n", path.w, path.h, path.fps, path.steps.len() + 1));
+    out.push_str(&format!(
+        "PARAMS {:.12} {} {} {:.12} {} {} {}\n",
+        smooth_frames,
+        u8::from(no_motion),
+        u8::from(preserve_scale),
+        zoom,
+        framing,
+        img.0,
+        img.1
+    ));
+    out.push_str(&format!("FRAME {} {:.12} {:.12} {:.12} {:.12} {:.12} {:.12}\n", k, m.a, m.b, m.c, m.d, m.e, m.f));
+    out.push_str("STEPS\n");
+    for st in &path.steps {
+        out.push_str(&format!("{:.12} {:.12} {:.12} {:.12} {:.12} {:.12}\n", st.a, st.b, st.c, st.d, st.e, st.f));
+    }
+    out.push_str("CORR\n");
+    for c in corr {
+        out.push_str(&format!("{:.12} {:.12} {:.12} {:.12} {:.12} {:.12}\n", c.a, c.b, c.c, c.d, c.e, c.f));
+    }
+    if let Ok(mut f) = std::fs::File::create(&file) {
+        let _ = f.write_all(out.as_bytes());
+    }
+}
+
 /// Warp Stabilizer: see the module docs.
 pub fn warp_stabilizer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let Some(env) = cx.env else { return };
@@ -1243,6 +1397,19 @@ pub fn warp_stabilizer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let (lw, lh) = (img.w as f64, img.h as f64);
     let z = Affine::translate(lw / 2.0, lh / 2.0).then_apply(&Affine::scale(zoom, zoom)).then_apply(&Affine::translate(-lw / 2.0, -lh / 2.0));
     let m = z.then_apply(&to_layer).then_apply(&corr[k]).then_apply(&from_layer);
+    #[cfg(not(target_arch = "wasm32"))]
+    dump_stabilizer(
+        &path,
+        smooth * (0.5 + crop_less),
+        chv(e, "result") == 1,
+        bv(e, "preserve_scale"),
+        corr,
+        zoom,
+        framing,
+        k,
+        &m,
+        (img.w, img.h),
+    );
     let src = img.clone();
     affine_warp(img, &m);
     match framing {

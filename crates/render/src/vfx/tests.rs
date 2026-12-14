@@ -2257,7 +2257,7 @@ mod stabilizer_live_and_kept {
         assert!(store::decode(&store::encode(&id, &nan).unwrap(), &id).is_none(), "a NaN step");
         let header = |count: u32| {
             [
-                b"FCSTAB\x00\x02".as_slice(),
+                b"FCSTAB\x00\x03".as_slice(),
                 &4u32.to_le_bytes(),
                 b"clip",
                 &480u32.to_le_bytes(),
@@ -2274,8 +2274,10 @@ mod stabilizer_live_and_kept {
         assert!(store::decode(&past, &id).is_none(), "a range past the last frame there is");
         let overlapping = Ranges { ranges: vec![Range { start: 0, steps: steps(4, 0.0) }, Range { start: 4, steps: steps(4, 0.0) }], ..ranges.clone() };
         assert!(store::decode(&store::encode(&id, &overlapping).unwrap(), &id).is_none(), "ranges sharing a frame");
-        let old = [b"FCSTAB\x00\x01".as_slice(), &bytes[8..]].concat();
-        assert!(store::decode(&old, &id).is_none(), "a file of the first format is analysed again");
+        for old_magic in [b"FCSTAB\x00\x01", b"FCSTAB\x00\x02"] {
+            let old = [old_magic.as_slice(), &bytes[8..]].concat();
+            assert!(store::decode(&old, &id).is_none(), "a file of an older format is analysed again");
+        }
     }
 }
 
@@ -2931,5 +2933,52 @@ mod hidden_stabilizers {
         let mut s = scene(&[]);
         s.p.sequence_mut(s.seq).unwrap().video_tracks[0].enabled = false;
         assert!(s.hidden());
+    }
+}
+
+
+
+
+/// The analysis prefilter: a flat frame becomes the neutral grey, a Nyquist checkerboard
+/// vanishes, a slow ramp keeps its direction, and everything stays finite in [0, 1].
+mod smooth_gray_prefilter {
+    use super::super::temporal::smooth_gray;
+    use crate::track::Gray;
+
+    #[test]
+    fn flat_frames_become_neutral_checkerboards_vanish_and_ramps_keep_direction() {
+        let flat = Gray::new(32, 24, vec![0.81f32; 32 * 24]);
+        let s = smooth_gray(&flat);
+        assert_eq!((s.w, s.h), (32, 24));
+        let neutral = 128.0 / 255.0;
+        assert!(s.px.iter().all(|&v| (v - neutral).abs() < 1e-4), "a flat frame becomes neutral grey");
+        let (w, h) = (64, 48);
+        let mut px = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                px[y * w + x] = if (x + y) % 2 == 0 { 0.6 } else { 0.4 };
+            }
+        }
+        let s = smooth_gray(&Gray::new(w, h, px));
+        let mut interior = 0.0f32;
+        let mut border = 0.0f32;
+        for y in 0..h {
+            for x in 0..w {
+                let d = (s.px[y * w + x] - neutral).abs();
+                if (16..w - 16).contains(&x) && (16..h - 16).contains(&y) {
+                    interior = interior.max(d);
+                } else {
+                    border = border.max(d);
+                }
+            }
+        }
+        assert!(interior < 1e-3, "a checkerboard is removed in the interior: {interior:.4}");
+        assert!(border < 0.5, "the clamped border only leaks a little: {border:.4}");
+        // a bright/dark step: around the edge the local normalisation keeps the contrast sign
+        let step: Vec<f32> = (0..w * h).map(|i| if i % w < w / 2 { 0.35 } else { 0.65 }).collect();
+        let s = smooth_gray(&Gray::new(w, h, step));
+        let mid = (h / 2) * w + w / 2;
+        assert!(s.px[mid - 6] < neutral && s.px[mid + 6] > neutral, "a step edge keeps its contrast direction");
+        assert!(s.px.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "output stays in range");
     }
 }
