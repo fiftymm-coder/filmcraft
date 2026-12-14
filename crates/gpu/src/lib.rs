@@ -606,7 +606,7 @@ impl GpuCompositor {
     }
 
     fn plane_texture(&mut self, w: u32, h: u32, format: wgpu::TextureFormat, bytes: &[u8], bpp: u32) -> wgpu::TextureView {
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let t = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("filmcraft-plane"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -617,14 +617,14 @@ impl GpuCompositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let t1 = std::time::Instant::now();
+        let t1 = web_time::Instant::now();
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             bytes,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        let t2 = std::time::Instant::now();
+        let t2 = web_time::Instant::now();
         self.uploaded_bytes += bytes.len() as u64;
         self.plane_create_ms += (t1 - t0).as_secs_f32() * 1e3;
         self.plane_write_ms += (t2 - t1).as_secs_f32() * 1e3;
@@ -963,7 +963,7 @@ impl GpuCompositor {
             FramePlan::Composite { width, height, steps } => return self.composite_steps(*width, *height, steps, prep, resolve),
         };
         let (w, h) = (w.max(1), h.max(1));
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let accum_view = Self::target(&self.device, &mut self.accum, w, h, ACCUM_FORMAT, wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
         let backdrop_view = if layers.iter().any(|l| l.blend.reads_destination()) {
             Some(Self::target(&self.device, &mut self.backdrop, w, h, ACCUM_FORMAT, wgpu::TextureUsages::COPY_DST))
@@ -1228,7 +1228,14 @@ impl GpuCompositor {
                         Some(Self::target(&self.device, &mut self.transition_result, dims.0, dims.1, ACCUM_FORMAT, wgpu::TextureUsages::empty()))
                     };
                     let target = result.as_ref().map_or((&canvas, wgpu::LoadOp::Load), |view| (view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
-                    self.transition.draw((&self.device, &self.queue), target, [&views[0], &views[1]], dims, effect, (*progress, *scale));
+                    // a transition records and submits commands of its own, outside the layer draws
+                    // the split measures above: it reports the two halves, and each goes where the
+                    // rest of that half goes
+                    let (record_ms, submit_ms) = self.transition.draw((&self.device, &self.queue), target, [&views[0], &views[1]], dims, effect, (*progress, *scale));
+                    if self.measuring {
+                        self.split_ms[1] += record_ms;
+                        self.split_ms[2] += submit_ms;
+                    }
                     if let Some(result) = result {
                         self.blend_transition_result(&canvas, &result, dims, *blend);
                     }
@@ -1257,6 +1264,7 @@ impl GpuCompositor {
 
     /// Blend the already-rendered, linear premultiplied transition as one full-frame layer.
     fn blend_transition_result(&mut self, canvas: &wgpu::TextureView, result: &wgpu::TextureView, (w, h): (u32, u32), blend: Blend) {
+        let t0 = web_time::Instant::now();
         let rgba = SrcInfo {
             kind: 1,
             code_scale: 1.0,
@@ -1291,7 +1299,14 @@ impl GpuCompositor {
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..6, 0..1);
         }
-        self.queue.submit([enc.finish()]);
+        let cmd = enc.finish();
+        let t1 = web_time::Instant::now();
+        self.queue.submit([cmd]);
+        let t2 = web_time::Instant::now();
+        if self.measuring {
+            self.split_ms[1] += (t1 - t0).as_secs_f32() * 1e3;
+            self.split_ms[2] += (t2 - t1).as_secs_f32() * 1e3;
+        }
     }
 
     /// What this device runs, for planning its frames ([`filmcraft_render::plan::plan_frame`]):
@@ -1305,6 +1320,7 @@ impl GpuCompositor {
     /// run there, and the result replaces the accumulator. None when the stage can't run them
     /// (nothing is drawn then).
     fn adjust(&mut self, canvas: &wgpu::TextureView, (w, h): (u32, u32), ops: &[filmcraft_render::gpufx::FxOp]) -> Option<()> {
+        let t0 = web_time::Instant::now();
         let rgba = SrcInfo {
             kind: 1,
             code_scale: 1.0,
@@ -1354,7 +1370,14 @@ impl GpuCompositor {
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..6, 0..1);
         }
-        self.queue.submit([enc.finish()]);
+        let cmd = enc.finish();
+        let t1 = web_time::Instant::now();
+        self.queue.submit([cmd]);
+        let t2 = web_time::Instant::now();
+        if self.measuring {
+            self.split_ms[1] += (t1 - t0).as_secs_f32() * 1e3;
+            self.split_ms[2] += (t2 - t1).as_secs_f32() * 1e3;
+        }
         Some(())
     }
 
@@ -1363,7 +1386,7 @@ impl GpuCompositor {
     /// (`plan_frame` composites only the transitions and adjustment layers the device draws);
     /// None on a failed read-back.
     pub fn render_export_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<f32>)> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         self.render_plan(plan, prep, true, false);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export") });
         let size = self.copy_accumulator(&mut enc)?;
@@ -1487,7 +1510,7 @@ impl GpuCompositor {
         if w == 0 || h == 0 {
             return None;
         }
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         // A failed map may already be unmapped; public unmap would report another error.
         // Own the staging buffer for this attempt and cache it again only after success.
         // Otherwise drop it so the next copy creates fresh storage instead of reusing it.
@@ -1499,7 +1522,7 @@ impl GpuCompositor {
         });
         wait(&self.device, &rx)?;
         export_renderer::timing::add_map_wait(t.elapsed());
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let (width, row) = (w as usize, row as usize);
         let mut out = filmcraft_frame::pool::take_f32_overwritten(width.checked_mul(h as usize)?.checked_mul(4)?);
         let data = slice.get_mapped_range().ok()?;
@@ -1525,7 +1548,7 @@ impl GpuCompositor {
     ///
     /// [`render_export_prepared`]: Self::render_export_prepared
     pub fn render_export_rgba8_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> Option<(u32, u32, Vec<u8>)> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         self.render_plan(plan, prep, true, false);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite-export-rgba8") });
         self.resolve_export_rgba8(&mut enc)?;
@@ -1608,7 +1631,7 @@ impl GpuCompositor {
         if w == 0 || h == 0 {
             return None;
         }
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let (buf, capacity) = self.output_readback_buf.take()?;
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1617,7 +1640,7 @@ impl GpuCompositor {
         });
         wait(&self.device, &rx)?;
         export_renderer::timing::add_map_wait(t.elapsed());
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let (width, row) = ((w as usize).checked_mul(4)?, row as usize);
         let mut out = Vec::with_capacity(width.checked_mul(h as usize)?);
         let data = slice.get_mapped_range().ok()?;
