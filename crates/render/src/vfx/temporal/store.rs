@@ -25,7 +25,7 @@ use super::ranges::{MAX_SOURCE_STEPS, Range, Ranges};
 
 /// Format and tracker version: bump it when the file layout or the analysis changes, so paths
 /// made by an older tracker are made again.
-const MAGIC: &[u8; 8] = b"FCSTAB\x00\x03";
+const MAGIC: &[u8; 8] = b"FCSTAB\x00\x05";
 /// Most ranges a file may hold.
 const MAX_RANGES: usize = 1 << 16;
 /// Longest identity a file may hold.

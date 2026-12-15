@@ -311,6 +311,7 @@ pub const GPU_EFFECTS: &[&str] = &[
     "vignette",
     "video_limiter",
     "lumetri",
+    "warp_stabilizer",
 ];
 
 /// `Image::transformed` without the mip path: the destination rectangle it writes and the inverse.
@@ -718,6 +719,20 @@ impl FxOp {
                     lut: input_lut.map(InputLut::new),
                     gpu_capable,
                 }
+            }
+            "warp_stabilizer" => {
+                // Perspective and Subspace are similarity in this engine. Framing 0 (Stabilize
+                // Only) and 2 (Crop, Auto-scale) are one resample with the same matrix the CPU
+                // warp uses; framing 1 (Crop) and 3 (Synthesize Edges) need extra CPU passes.
+                let framing = crate::vfx::chv(e, "framing");
+                if framing != 0 && framing != 2 {
+                    return None;
+                }
+                let sf = crate::vfx::stabilizer_frame(e, cx, w, h)?;
+                if minifies(&sf.m, w, h) {
+                    return None;
+                }
+                FxOp::Resample(resample(w, h, &sf.m, 1.0))
             }
             _ => return None,
         })

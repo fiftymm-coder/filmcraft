@@ -23,6 +23,11 @@ pollster = "1"
 rayon = { workspace = true }
 web-time = "1"
 
+# Native backends for every binary that links the GPU crate on its own (the CLI exports with the
+# GPU only when wgpu was compiled with them; the desktop app pulled them in through eframe).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12", "gles"] }
+
 [dev-dependencies]
 pollster = "1"
 tempfile = "3"

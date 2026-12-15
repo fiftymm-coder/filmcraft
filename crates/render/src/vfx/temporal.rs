@@ -137,38 +137,33 @@ fn gray_of(img: &Image) -> Gray {
 /// the tracker would otherwise invent.
 pub(super) fn smooth_gray(g: &Gray) -> Gray {
     let (w, h) = (g.w, g.h);
+    // 5-tap binomial, horizontal then vertical; each output pixel sums in the same order as a
+    // plain loop, so the result is identical to the single-threaded reference.
     const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
-    let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut s = 0.0f32;
-            for (i, k) in K.iter().enumerate() {
-                let xx = (x as isize + i as isize - 2).clamp(0, w as isize - 1) as usize;
-                s += k * g.px[row + xx];
-            }
-            tmp[row + x] = s;
-        }
-    }
+    let tmp = binom_rows(&g.px, w, h);
     let mut blurred = vec![0.0f32; w * h];
-    for y in 0..h {
+    blurred.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        let mut rows = [0usize; 5];
+        for (i, r) in rows.iter_mut().enumerate() {
+            *r = (y as isize + i as isize - 2).clamp(0, h as isize - 1) as usize;
+        }
         for x in 0..w {
             let mut s = 0.0f32;
-            for (i, k) in K.iter().enumerate() {
-                let yy = (y as isize + i as isize - 2).clamp(0, h as isize - 1) as usize;
-                s += k * tmp[yy * w + x];
+            for i in 0..5 {
+                s += K[i] * tmp[rows[i] * w + x];
             }
-            blurred[y * w + x] = s;
+            dst[x] = s;
         }
-    }
+    });
     // local contrast normalisation: (x − mean) / (std + eps) · gain + offset
     let mean = box_mean(&blurred, w, h, 12);
-    let sq: Vec<f32> = blurred.iter().map(|v| v * v).collect();
+    let sq: Vec<f32> = blurred.par_iter().map(|v| v * v).collect();
     let mean2 = box_mean(&sq, w, h, 12);
     const GAIN: f32 = 45.0 / 255.0;
     const EPS: f32 = 6.0 / 255.0;
     const OFFSET: f32 = 128.0 / 255.0;
     let px: Vec<f32> = (0..w * h)
+        .into_par_iter()
         .map(|i| {
             let var = (mean2[i] - mean[i] * mean[i]).max(0.0);
             (OFFSET + GAIN * (blurred[i] - mean[i]) / (var.sqrt() + EPS)).clamp(0.0, 1.0)
@@ -177,38 +172,60 @@ pub(super) fn smooth_gray(g: &Gray) -> Gray {
     Gray::new(w, h, px)
 }
 
-/// Mean over a (2r+1)×(2r+1) window with replicated borders (separable sliding sums).
+/// Horizontal 5-tap binomial low-pass, rows in parallel.
+fn binom_rows(a: &[f32], w: usize, h: usize) -> Vec<f32> {
+    const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).zip(a.par_chunks_exact(w)).for_each(|(dst, src)| {
+        for x in 0..w {
+            let mut s = 0.0f32;
+            for (i, k) in K.iter().enumerate() {
+                let xx = (x as isize + i as isize - 2).clamp(0, w as isize - 1) as usize;
+                s += k * src[xx];
+            }
+            dst[x] = s;
+        }
+    });
+    out
+}
+
+/// Mean over a (2r+1)×(2r+1) window with replicated borders (separable sliding sums: rows in
+/// parallel, the column pass done as rows of the transposed image).
 fn box_mean(a: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let hor = box_mean_rows(a, w, h, r);
+    let t = transpose(&hor, w, h);
+    let t2 = box_mean_rows(&t, h, w, r);
+    transpose(&t2, h, w)
+}
+
+/// Horizontal box mean over a row-major image (sliding sums, replicated borders).
+fn box_mean_rows(a: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let win = (2 * r + 1) as f32;
-    let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        let row = y * w;
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).zip(a.par_chunks_exact(w)).for_each(|(dst, src)| {
         let mut s = 0.0f32;
         for k in -(r as isize)..=(r as isize) {
-            s += a[row + k.clamp(0, w as isize - 1) as usize];
+            s += src[k.clamp(0, w as isize - 1) as usize];
         }
-        tmp[row] = s / win;
+        dst[0] = s / win;
         for x in 1..w {
             let add = (x + r).min(w - 1);
             let rem = (x as isize - r as isize - 1).clamp(0, w as isize - 1) as usize;
-            s += a[row + add] - a[row + rem];
-            tmp[row + x] = s / win;
+            s += src[add] - src[rem];
+            dst[x] = s / win;
         }
-    }
+    });
+    out
+}
+
+/// Transpose a `w`×`h` row-major image into `h`×`w`.
+fn transpose(a: &[f32], w: usize, h: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; w * h];
-    for x in 0..w {
-        let mut s = 0.0f32;
-        for k in -(r as isize)..=(r as isize) {
-            s += tmp[k.clamp(0, h as isize - 1) as usize * w + x];
+    out.par_chunks_mut(h).enumerate().for_each(|(x, dst)| {
+        for y in 0..h {
+            dst[y] = a[y * w + x];
         }
-        out[x] = s / win;
-        for y in 1..h {
-            let add = (y + r).min(h - 1);
-            let rem = (y as isize - r as isize - 1).clamp(0, h as isize - 1) as usize;
-            s += tmp[add * w + x] - tmp[rem * w + x];
-            out[y * w + x] = s / win;
-        }
-    }
+    });
     out
 }
 
@@ -1196,6 +1213,48 @@ pub(crate) fn corrections(path: &StabilizerPath, smooth_frames: f64, no_motion: 
         let wrap = (d / std::f64::consts::TAU).round() * std::f64::consts::TAU;
         params[k][2] -= wrap;
     }
+    // Local linear regression (LOESS) with a Gaussian kernel: the weighted average alone is
+    // biased where the window is cut short at a clip's first and last frames, which made the
+    // correction ramp sharply over the opening frames (a visible kick / swing). Fitting a
+    // line to the window instead of a constant removes that edge bias while leaving the
+    // interior of a smooth path practically as before.
+    let loess = |sig: f64| -> Vec<[f64; 4]> {
+        let r = (sig * 3.0).ceil() as isize;
+        let inv2s2 = 1.0 / (2.0 * sig * sig);
+        (0..n as isize)
+            .map(|k| {
+                let lo = (k - r).max(0);
+                let hi = (k + r).min(n as isize - 1);
+                let (mut s0, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+                let mut t0 = [0.0f64; 4];
+                let mut t1 = [0.0f64; 4];
+                for i in lo..=hi {
+                    let j = (i - k) as f64;
+                    let w = (-(j * j) * inv2s2).exp();
+                    let pp = params[i as usize];
+                    s0 += w;
+                    s1 += w * j;
+                    s2 += w * j * j;
+                    for c in 0..4 {
+                        t0[c] += w * pp[c];
+                        t1[c] += w * j * pp[c];
+                    }
+                }
+                let det = s0 * s2 - s1 * s1;
+                let mut out = [0.0f64; 4];
+                if det.abs() > 1e-12 * s0 * s0 {
+                    for c in 0..4 {
+                        out[c] = (s2 * t0[c] - s1 * t1[c]) / det;
+                    }
+                } else {
+                    for c in 0..4 {
+                        out[c] = t0[c] / s0;
+                    }
+                }
+                out
+            })
+            .collect()
+    };
     let smoothed: Vec<[f64; 4]> = if no_motion {
         let mean = params.iter().fold([0.0; 4], |a, p| [a[0] + p[0], a[1] + p[1], a[2] + p[2], a[3] + p[3]]).map(|v| v / n as f64);
         vec![mean; n]
@@ -1203,22 +1262,7 @@ pub(crate) fn corrections(path: &StabilizerPath, smooth_frames: f64, no_motion: 
         // the loop below runs 6 sigma + 1 times per frame: a project-supplied radius must not size it
         // a NaN smoothness falls back to the minimum (`clamp` would pass the NaN on)
         let sigma = if smooth_frames.is_nan() { 0.01 } else { smooth_frames.clamp(0.01, MAX_SMOOTH_SIGMA) };
-        let r = (sigma * 3.0).ceil() as isize;
-        (0..n as isize)
-            .map(|k| {
-                let mut acc = [0.0; 4];
-                let mut ws = 0.0;
-                for j in -r..=r {
-                    let i = (k + j).clamp(0, n as isize - 1) as usize;
-                    let w = (-(j as f64).powi(2) / (2.0 * sigma * sigma)).exp();
-                    for c in 0..4 {
-                        acc[c] += params[i][c] * w;
-                    }
-                    ws += w;
-                }
-                acc.map(|v| v / ws)
-            })
-            .collect()
+        loess(sigma)
     };
     (0..n)
         .map(|k| {
@@ -1370,11 +1414,21 @@ fn dump_stabilizer(
     }
 }
 
-/// Warp Stabilizer: see the module docs.
-pub fn warp_stabilizer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
-    let Some(env) = cx.env else { return };
+/// A frame's Warp Stabilizer warp: the resample matrix (layer px → layer px, zoom and the
+/// frame's correction folded in) and the framing mode. Shared by the CPU warp and the GPU plan so
+/// both resample with the same matrix.
+pub(crate) struct StabilizerFrame {
+    pub m: Affine,
+    pub framing: u32,
+    /// `worst_cover(aw, ah, 4.0)` for framing 1 (Stabilize, Crop).
+    pub worst_crop: f64,
+}
+
+/// Work out the Warp Stabilizer resample for a layer `w`×`h` at the effect time of `cx`.
+pub(crate) fn stabilizer_frame(e: &EffectInstance, cx: &FxCtx, w: usize, h: usize) -> Option<StabilizerFrame> {
+    let env = cx.env?;
     let method = if chv(e, "method") == 0 { TrackMethod::Position } else { TrackMethod::PositionScaleRotation };
-    let Some(path) = stabilizer_path(env, cx.seconds, method, bv(e, "detailed")) else { return };
+    let path = stabilizer_path(env, cx.seconds, method, bv(e, "detailed"))?;
     let n = path.steps.len() + 1;
     let k = ((cx.seconds * path.fps).round().max(0.0) as usize).min(n - 1);
     let smooth = fv(e, "smoothness", cx) as f64 / 100.0 * path.fps;
@@ -1391,37 +1445,33 @@ pub fn warp_stabilizer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         _ => 1.0,
     } * extra;
     // analysis px → layer px
-    let s = img.w as f64 / aw;
+    let s = w as f64 / aw;
     let to_layer = Affine::scale(s, s);
     let from_layer = Affine::scale(1.0 / s, 1.0 / s);
-    let (lw, lh) = (img.w as f64, img.h as f64);
+    let (lw, lh) = (w as f64, h as f64);
     let z = Affine::translate(lw / 2.0, lh / 2.0).then_apply(&Affine::scale(zoom, zoom)).then_apply(&Affine::translate(-lw / 2.0, -lh / 2.0));
     let m = z.then_apply(&to_layer).then_apply(&corr[k]).then_apply(&from_layer);
     #[cfg(not(target_arch = "wasm32"))]
-    dump_stabilizer(
-        &path,
-        smooth * (0.5 + crop_less),
-        chv(e, "result") == 1,
-        bv(e, "preserve_scale"),
-        corr,
-        zoom,
-        framing,
-        k,
-        &m,
-        (img.w, img.h),
-    );
+    dump_stabilizer(&path, smooth * (0.5 + crop_less), chv(e, "result") == 1, bv(e, "preserve_scale"), corr, zoom, framing, k, &m, (w, h));
+    let worst_crop = if framing == 1 { corrected.worst_cover(aw, ah, 4.0) } else { 1.0 };
+    Some(StabilizerFrame { m, framing, worst_crop })
+}
+
+/// Warp Stabilizer: see the module docs.
+pub fn warp_stabilizer(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let (lw, lh) = (img.w as f64, img.h as f64);
+    let Some(sf) = stabilizer_frame(e, cx, img.w, img.h) else { return };
     let src = img.clone();
-    affine_warp(img, &m);
-    match framing {
+    affine_warp(img, &sf.m);
+    match sf.framing {
         1 => {
             // crop to the area every frame covers
-            let worst = corrected.worst_cover(aw, ah, 4.0);
-            let (mx, my) = (lw * (1.0 - 1.0 / worst) / 2.0, lh * (1.0 - 1.0 / worst) / 2.0);
+            let (mx, my) = (lw * (1.0 - 1.0 / sf.worst_crop) / 2.0, lh * (1.0 - 1.0 / sf.worst_crop) / 2.0);
             crate::effects::crop(img, (mx / lw) as f32, (my / lh) as f32, (mx / lw) as f32, (my / lh) as f32, 0.0);
         }
         3 => {
             // synthesise edges: fill uncovered pixels from the clamped source
-            if let Some(inv) = m.inverse() {
+            if let Some(inv) = sf.m.inverse() {
                 let w = img.w;
                 img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
                     for x in 0..w {

@@ -39,6 +39,7 @@ pub use temporal::{
     AnalysisPhase, AnalysisState, StabilizerPath, analysis_wanted_elsewhere, clear_analysis_queue, clear_stabilizer_cache, giving_way, set_analysis_queue,
     set_stabilizer_cache_dir, stabilizer_analysed, stabilizer_keys, stabilizer_path, stabilizer_progress, stabilizer_state, without_waiting_for_analysis,
 };
+pub(crate) use temporal::{StabilizerFrame, stabilizer_frame};
 pub(crate) use text::film_time_format;
 
 /// What an effect may know about the clip beyond its own pixels.

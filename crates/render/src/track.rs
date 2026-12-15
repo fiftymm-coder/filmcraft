@@ -25,7 +25,7 @@ use filmcraft_project::TrackMethod;
 use rayon::prelude::*;
 
 /// Most features tracked per frame.
-pub const MAX_FEATURES: usize = 160;
+pub const MAX_FEATURES: usize = 480;
 const WIN: i32 = 7;
 const LEVELS: usize = 4;
 const FB_MAX: f32 = 0.5;
@@ -417,6 +417,144 @@ pub fn fit_robust(method: TrackMethod, src: &[Vec2], dst: &[Vec2]) -> Option<(Af
     Some((model, inliers))
 }
 
+/// Photometric refinement of a similarity step (tx, ty, angle, log scale) by Gauss–Newton over the
+/// whole frame at half resolution. LK tracks a sparse set of points; this aligns all the agreeing
+/// texture instead and gives rotation the lever arm of the whole picture.
+fn refine_similarity(a: &Gray, b: &Gray, region: &[Vec2], init: Affine) -> Option<Affine> {
+    if a.w != b.w || a.h != b.h || a.w < 32 || a.h < 32 || region.len() < 3 {
+        return None;
+    }
+    let (w, h) = (a.w as f64, a.h as f64);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let s0 = (init.a * init.a + init.b * init.b).sqrt();
+    if !(s0.is_finite() && s0 > 1e-6) {
+        return None;
+    }
+    let th0 = init.b.atan2(init.a);
+    let phi0 = s0.ln();
+    let c0 = init.apply(Vec2::new(cx, cy));
+    let (ax, ay) = (c0.x - cx, c0.y - cy);
+    let mut p = [ax, ay, th0, phi0];
+    let step = if a.w * a.h > 400_000 { 4i32 } else { 2i32 };
+    let mut av = Vec::new();
+    let mut gx = Vec::new();
+    let mut gy = Vec::new();
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for v in region {
+        x0 = x0.min(v.x);
+        y0 = y0.min(v.y);
+        x1 = x1.max(v.x);
+        y1 = y1.max(v.y);
+    }
+    let (x0, y0) = ((x0.floor() as i32).max(0), (y0.floor() as i32).max(0));
+    let (x1, y1) = ((x1.ceil() as i32).min(a.w as i32 - 1), (y1.ceil() as i32).min(a.h as i32 - 1));
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            let pt = Vec2::new(x as f64, y as f64);
+            if point_in(region, pt.x, pt.y) && dist_to_poly(region, pt) > 4.0 && x >= 2 && y >= 2 && x <= a.w as i32 - 3 && y <= a.h as i32 - 3 {
+                av.push(a.sample(x as f32, y as f32));
+                gx.push(x as f64);
+                gy.push(y as f64);
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if av.len() < 100 {
+        return None;
+    }
+    for _ in 0..12 {
+        let s = p[3].exp();
+        let (sn, cs) = p[2].sin_cos();
+        let (ra, rb) = (s * cs, s * sn);
+        let mut hm = [[0.0f64; 4]; 4];
+        let mut gv = [0.0f64; 4];
+        let mut used = 0usize;
+        for i in 0..av.len() {
+            let (ux, uy) = (gx[i] - cx, gy[i] - cy);
+            let vx = ra * ux - rb * uy;
+            let vy = rb * ux + ra * uy;
+            let qx = cx + vx + p[0];
+            let qy = cy + vy + p[1];
+            if qx < 2.0 || qy < 2.0 || qx > w - 3.0 || qy > h - 3.0 {
+                continue;
+            }
+            let r = b.sample(qx as f32, qy as f32) - av[i];
+            let bx = 0.5 * (b.sample((qx + 1.0) as f32, qy as f32) - b.sample((qx - 1.0) as f32, qy as f32));
+            let by = 0.5 * (b.sample(qx as f32, (qy + 1.0) as f32) - b.sample(qx as f32, (qy - 1.0) as f32));
+            let (bxf, byf) = (bx as f64, by as f64);
+            let j = [bxf, byf, -bxf * vy + byf * vx, bxf * vx + byf * vy];
+            let u = r as f64 / 0.06;
+            let wt = 1.0 / (1.0 + u * u);
+            for r0 in 0..4 {
+                gv[r0] += wt * j[r0] * r as f64;
+                for c0 in 0..4 {
+                    hm[r0][c0] += wt * j[r0] * j[c0];
+                }
+            }
+            used += 1;
+        }
+        if used < 100 {
+            return None;
+        }
+        let d = solve4(hm, [-gv[0], -gv[1], -gv[2], -gv[3]])?;
+        p[0] += d[0];
+        p[1] += d[1];
+        p[2] += d[2];
+        p[3] += d[3];
+        if !p.iter().all(|v| v.is_finite())
+            || (p[2] - th0).abs() > 0.03
+            || (p[3] - phi0).abs() > 0.02
+            || (p[0] - ax).hypot(p[1] - ay) > 6.0
+        {
+            return None;
+        }
+        if d[0].abs() + d[1].abs() < 1e-4 && d[2].abs() < 1e-6 && d[3].abs() < 1e-6 {
+            break;
+        }
+    }
+    let s = p[3].exp();
+    let (sn, cs) = p[2].sin_cos();
+    let (a_, b_) = (s * cs, s * sn);
+    let e = cx + p[0] - (a_ * cx - b_ * cy);
+    let f = cy + p[1] - (b_ * cx + a_ * cy);
+    Some(Affine { a: a_, b: b_, c: -b_, d: a_, e, f })
+}
+
+fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for c in 0..4 {
+        let mut piv = c;
+        for r in c + 1..4 {
+            if a[r][c].abs() > a[piv][c].abs() {
+                piv = r;
+            }
+        }
+        if a[piv][c].abs() < 1e-14 {
+            return None;
+        }
+        a.swap(c, piv);
+        b.swap(c, piv);
+        for r in c + 1..4 {
+            let f = a[r][c] / a[c][c];
+            for k in c..4 {
+                a[r][k] -= f * a[c][k];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    let mut x = [0.0; 4];
+    for r in (0..4).rev() {
+        let mut s = b[r];
+        for k in r + 1..4 {
+            s -= a[r][k] * x[k];
+        }
+        x[r] = s / a[r][r];
+    }
+    x.into_iter().all(|v| v.is_finite()).then_some(x)
+}
+
 /// One tracking step's result.
 #[derive(Clone, Debug)]
 pub struct Step {
@@ -461,6 +599,14 @@ pub fn track_step(a: &Prepared, b: &Prepared, region: &[Vec2], method: TrackMeth
     if inliers < 3 {
         return None;
     }
+    // Dense photometric refinement (Gauss-Newton similarity over the whole frame) for the
+    // stabilizer's Position/Scale/Rotation steps: it cuts the frame-to-frame noise of the
+    // tracked angle and shift, which the sparse LK fit leaves at about half a pixel at 6K.
+    let transform = if method == TrackMethod::PositionScaleRotation {
+        refine_similarity(a.base(), b.base(), region, transform).unwrap_or(transform)
+    } else {
+        transform
+    };
     Some(Step { transform, features: feats.len(), tracked: src.len(), inliers })
 }
 
